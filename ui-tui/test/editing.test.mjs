@@ -9,25 +9,25 @@ import {
   createTerminalBackspaceTracker,
   editComposer,
   hasInkInputEmitter,
-  removeLastCodePoint,
+  removeLastGrapheme,
   stepHistory,
 } from "../dist/editing.mjs";
 
 test("backspacing an emoji removes the whole character", () => {
-  assert.equal(removeLastCodePoint("hi 👋"), "hi ");
-  assert.equal(removeLastCodePoint("👋"), "");
-  assert.equal(removeLastCodePoint("a𝄞b"), "a𝄞");
+  assert.equal(removeLastGrapheme("hi 👋"), "hi ");
+  assert.equal(removeLastGrapheme("👋"), "");
+  assert.equal(removeLastGrapheme("a𝄞b"), "a𝄞");
 });
 
 test("plain ASCII and empty strings behave as before", () => {
-  assert.equal(removeLastCodePoint("hello"), "hell");
-  assert.equal(removeLastCodePoint("x"), "");
-  assert.equal(removeLastCodePoint(""), "");
+  assert.equal(removeLastGrapheme("hello"), "hell");
+  assert.equal(removeLastGrapheme("x"), "");
+  assert.equal(removeLastGrapheme(""), "");
 });
 
-test("accented and Arabic text loses one code point", () => {
-  assert.equal(removeLastCodePoint("café"), "caf");
-  assert.equal(removeLastCodePoint("مرحبا"), "مرحب");
+test("backspace removes one letter from precomposed accented and Arabic text", () => {
+  assert.equal(removeLastGrapheme("café"), "caf");
+  assert.equal(removeLastGrapheme("مرحبا"), "مرحب");
 });
 
 test("typing at the cursor inserts without overwriting the suffix", () => {
@@ -60,6 +60,58 @@ test("movement, backspace and forward delete preserve Unicode code points", () =
   assert.deepEqual(editComposer(after, "left"), before);
   assert.deepEqual(editComposer(before, "delete"), { text: "ab", cursor: 1 });
   assert.deepEqual(editComposer(after, "backspace"), { text: "ab", cursor: 1 });
+});
+
+for (const [name, cluster] of [
+  ["ZWJ family emoji", "👨‍👩‍👧"],
+  ["flag", "🇵🇰"],
+  ["skin-tone emoji", "👋🏽"],
+  ["letter with a combining accent", "e\u0301"],
+]) {
+  const text = `a${cluster}b`;
+  const before = { text, cursor: 1 };
+  const after = { text, cursor: 1 + cluster.length };
+  const removed = { text: "ab", cursor: 1 };
+
+  test(`shared input backspace removes the entire ${name}`, () => {
+    assert.equal(removeLastGrapheme(`a${cluster}`), "a");
+  });
+
+  test(`composer backspace removes the entire ${name} before the cursor`, () => {
+    assert.deepEqual(editComposer(after, "backspace"), removed);
+  });
+
+  test(`composer delete removes the entire ${name} after the cursor`, () => {
+    assert.deepEqual(editComposer(before, "delete"), removed);
+  });
+
+  test(`composer arrows step across the entire ${name}`, () => {
+    assert.deepEqual(editComposer(before, "right"), after);
+    assert.deepEqual(editComposer(after, "left"), before);
+  });
+}
+
+test("inserting a joiner leaves the cursor after the newly joined emoji", () => {
+  const joined = "👩‍👧";
+  assert.deepEqual(editComposer({ text: "👩👧!", cursor: "👩".length }, { insert: "\u200d" }), {
+    text: joined + "!",
+    cursor: joined.length,
+  });
+});
+
+test("deleting between regional indicators leaves the cursor after the newly formed flag", () => {
+  const text = "🇵x🇰!";
+  const joined = { text: "🇵🇰!", cursor: "🇵🇰".length };
+  assert.deepEqual(editComposer({ text, cursor: "🇵".length }, "delete"), joined);
+  assert.deepEqual(editComposer({ text, cursor: "🇵x".length }, "backspace"), joined);
+});
+
+test("word deletion removes the whole cluster when a combining mark follows a space", () => {
+  const text = "a \u0301b!";
+  assert.deepEqual(editComposer({ text, cursor: text.length - 1 }, "deleteWord"), {
+    text: "a!",
+    cursor: 1,
+  });
 });
 
 test("word deletion keeps the suffix and replacements reset the cursor", () => {

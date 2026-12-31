@@ -34,7 +34,7 @@ import { clarifyReserve, maskSecret } from "./clarify";
 import {
   createTerminalBackspaceTracker,
   editComposer,
-  removeLastCodePoint,
+  removeLastGrapheme,
   stepHistory,
   type TerminalBackspaceTracker,
 } from "./editing";
@@ -1103,7 +1103,7 @@ export function App({
         if (key.backspace || key.delete) {
           setPending({
             ...pending,
-            tellText: removeLastCodePoint(pending.tellText || ""),
+            tellText: removeLastGrapheme(pending.tellText || ""),
           });
           return;
         }
@@ -1425,7 +1425,7 @@ export function App({
         return;
       }
       if (key.backspace || key.delete) {
-        setClarify({ ...clarify, text: removeLastCodePoint(clarify.text) });
+        setClarify({ ...clarify, text: removeLastGrapheme(clarify.text) });
         return;
       }
       if (chunk && !key.ctrl && !key.meta && !key.tab) {
@@ -1606,7 +1606,7 @@ export function App({
       if (key.backspace || key.delete) {
         setSkillsHub({
           ...skillsHub,
-          filter: removeLastCodePoint(skillsHub.filter),
+          filter: removeLastGrapheme(skillsHub.filter),
           index: 0,
         });
         return;
@@ -1653,7 +1653,7 @@ export function App({
       if (key.backspace || key.delete) {
         setPluginsHub({
           ...pluginsHub,
-          filter: removeLastCodePoint(pluginsHub.filter),
+          filter: removeLastGrapheme(pluginsHub.filter),
           index: 0,
         });
         return;
@@ -1690,7 +1690,7 @@ export function App({
       if (key.backspace || key.delete) {
         setAgentsHub({
           ...agentsHub,
-          filter: removeLastCodePoint(agentsHub.filter),
+          filter: removeLastGrapheme(agentsHub.filter),
           index: 0,
         });
         return;

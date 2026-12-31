@@ -1,22 +1,24 @@
-/**
- * Pure text-editing helpers for the TUI inputs, tested without Ink.
- *
- * JavaScript strings are UTF-16, so `slice(0, -1)` removes one code unit,
- * not one character: backspacing an emoji (a surrogate pair) would leave
- * half of it behind as a lone surrogate. Removing the last code point
- * keeps backspace behaving the way the person typing expects.
- */
+/** Pure text-editing helpers for the TUI inputs. */
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
-/** The text with its last Unicode code point removed ("" stays ""). */
-export function removeLastCodePoint(text: string): string {
-  const points = Array.from(text);
-  points.pop();
-  return points.join("");
+function previousBoundary(text: string, cursor: number): number {
+  if (cursor === 0) return 0;
+  return graphemes.segment(text).containing(cursor - 1)!.index;
+}
+
+function nextBoundary(text: string, cursor: number): number {
+  if (cursor === text.length) return cursor;
+  const cluster = graphemes.segment(text).containing(cursor)!;
+  return cluster.index + cluster.segment.length;
+}
+
+export function removeLastGrapheme(text: string): string {
+  return text.slice(0, previousBoundary(text, text.length));
 }
 
 interface Composer {
   text: string;
-  /** UTF-16 offset, always at a code point boundary. */
+  /** UTF-16 offset, always at a grapheme boundary. */
   cursor: number;
 }
 
@@ -29,28 +31,36 @@ type Edit =
   | { insert: string }
   | { replace: string };
 
+function spliceComposer(text: string, start: number, end: number, insert = ""): Composer {
+  const result = text.slice(0, start) + insert + text.slice(end);
+  let cursor = start + insert.length;
+  // An edit can join the prefix and suffix into one cluster (for example, a flag).
+  if (cursor > 0 && cursor < result.length) cursor = nextBoundary(result, cursor - 1);
+  return { text: result, cursor };
+}
+
 export function editComposer({ text, cursor }: Composer, edit: Edit): Composer {
   if (typeof edit === "object" && "replace" in edit) {
     return { text: edit.replace, cursor: edit.replace.length };
   }
 
-  const before = text.slice(0, cursor);
-  const after = text.slice(cursor);
-  if (typeof edit === "object") {
-    return { text: before + edit.insert + after, cursor: cursor + edit.insert.length };
-  }
+  if (typeof edit === "object") return spliceComposer(text, cursor, cursor, edit.insert);
 
-  if (edit === "right" || edit === "delete") {
-    const next = after.replace(/^./su, "");
-    return edit === "right"
-      ? { text, cursor: text.length - next.length }
-      : { text: before + next, cursor };
+  switch (edit) {
+    case "left":
+      return { text, cursor: previousBoundary(text, cursor) };
+    case "right":
+      return { text, cursor: nextBoundary(text, cursor) };
+    case "backspace":
+      return spliceComposer(text, previousBoundary(text, cursor), cursor);
+    case "delete":
+      return spliceComposer(text, cursor, nextBoundary(text, cursor));
+    case "deleteWord": {
+      const start = text.slice(0, cursor).search(/\s*\S+\s*$/);
+      if (start < 0) return { text, cursor };
+      return spliceComposer(text, graphemes.segment(text).containing(start)!.index, cursor);
+    }
   }
-
-  const prefix = edit === "deleteWord"
-    ? before.replace(/\s*\S+\s*$/, "")
-    : removeLastCodePoint(before);
-  return { text: edit === "left" ? text : prefix + after, cursor: prefix.length };
 }
 
 export interface HistoryNavigationState {
