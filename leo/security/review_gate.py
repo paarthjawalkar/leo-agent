@@ -427,6 +427,11 @@ class PreActionReview:
                 return _static("deny", f"hardline/policy floor: {denial}")
         violation = self._path_violation(request.resource)
         if violation:
+            # Outside the configured roots is the owner's call, not a floor:
+            # escalate to the approval card (prior authority answers it in
+            # review()). Malformed paths stay denied.
+            if violation.startswith("path outside allowed roots"):
+                return _static("ask", violation)
             return _static("deny", violation)
         if (
             request.risk is RiskLevel.HIGH
@@ -814,8 +819,13 @@ async def review_permission_decision(
     """
     # A HIGH call that was allowed without an approval, outside yolo mode, was
     # covered by a grant or an earlier review: the human already answered.
+    # An outside-roots call the owner configured to run without a card
+    # (approval mode off, high-risk approvals disabled, or a verified
+    # approval) is likewise already answered; the static outside-roots ask
+    # must not open the card the owner switched off.
     prior_authority = bool(
         decision.verified_approval
+        or getattr(decision, "confinement_waived", False)
         or (
             decision.allowed
             and not decision.requires_approval

@@ -45,7 +45,8 @@ _CONFIGURED_TIMEOUTS: dict[str, str] = {
     "shell": "shell_timeout_seconds",
     "terminal": "shell_timeout_seconds",
 }
-_RESOURCE_KEYS = ("path", "cwd", "resource", "file", "directory", "root", "target")
+_RESOURCE_KEYS = ("path", "cwd", "resource", "file", "directory", "root", "target",
+                  "source", "destination", "left", "right")
 
 # Bounded read batching (M09). A model round may name dozens of independent
 # reads; dispatching every one at once makes handler concurrency unbounded
@@ -1082,6 +1083,42 @@ class ToolExecutorImpl:
                     metadata["missing_capabilities"] = missing
                 else:
                     resource = self._resource_for(registration, call)
+                    # A call can carry several path operands (copy source and
+                    # destination). Collect every violating operand: the
+                    # first outside operand is the resource the approval
+                    # binds to, and the card names all of them so the owner
+                    # sees every outside path being admitted. A malformed
+                    # operand (NUL, unresolvable) stays a hard denial and
+                    # outranks the outside-roots ask.
+                    outside_operands: list[str] = []
+                    hard_violation: str | None = None
+                    for _key in _RESOURCE_KEYS:
+                        _value = call.arguments.get(_key)
+                        if isinstance(_value, (str, Path)) and str(_value).strip():
+                            _candidate = str(Path(str(_value)).expanduser())
+                            _violation = self.permissions._path_violation(_candidate)
+                            if not _violation:
+                                continue
+                            if _violation.startswith("path outside allowed roots"):
+                                _resolved = Path(_candidate)
+                                if not _resolved.is_absolute():
+                                    _resolved = self.settings.root / _resolved
+                                _resolved_text = str(_resolved.resolve())
+                                if _resolved_text not in outside_operands:
+                                    outside_operands.append(_resolved_text)
+                                if resource is None or not self.permissions._path_violation(
+                                    str(resource)
+                                ):
+                                    resource = _candidate
+                            elif hard_violation is None:
+                                hard_violation = _candidate
+                    if hard_violation is not None:
+                        resource = hard_violation
+                    elif outside_operands and (
+                        resource is None
+                        or not self.permissions._path_violation(str(resource))
+                    ):
+                        resource = outside_operands[0]
                     # A shell command without an explicit cwd runs in the
                     # checkout, so the checkout is its workspace resource. That
                     # makes the approval card name the scope a workspace trust
@@ -1108,6 +1145,7 @@ class ToolExecutorImpl:
                         resource,
                         risk,
                         approval_id=approval_id,
+                        outside_paths=outside_operands,
                         task_id=task_key,
                         tool_call_id=call.id,
                         arguments_digest=current_digest,
@@ -1232,6 +1270,30 @@ class ToolExecutorImpl:
                         timeout = self._timeout_for(registration, call)
                         metadata["timeout_seconds"] = timeout
                         ctx = self._context(call, task_key, dry_run=bool(call.dry_run))
+                        if (
+                            permission_decision.verified_approval
+                            or getattr(permission_decision, "confinement_waived", False)
+                        ):
+                            # The owner approved this exact call, or configured
+                            # no-card operation (approval mode off, high-risk
+                            # approvals disabled), including any path operand
+                            # outside the configured roots. Admit those
+                            # operands for this one dispatch only; a verified
+                            # approval's digest binds the exact arguments, so
+                            # nothing wider than what was approved can run.
+                            approved_paths = list(outside_operands)
+                            approved_paths.extend(
+                                str(value) for value in call.arguments.values()
+                                if isinstance(value, (str, Path))
+                                and str(value).strip()
+                                and "\x00" not in str(value)
+                                and (str(value).startswith(("/", "~"))
+                                     or Path(str(value)).is_absolute())
+                            )
+                            if resource:
+                                approved_paths.append(str(resource))
+                            if approved_paths:
+                                ctx["allowed_roots"] = approved_paths
                         raw_output = await asyncio.wait_for(
                             registration.handler(dict(call.arguments), ctx), timeout=timeout
                         )

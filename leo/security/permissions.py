@@ -421,8 +421,30 @@ class PermissionManagerImpl:
         approval_id: str | None = None
 
         violation = self._path_violation(resource)
-        if violation:
+        # A path outside the configured roots is an approval ask, not a
+        # silent denial: LEO works across the owner's own system, so the
+        # owner gets a card naming the path and can say yes for this exact
+        # call. Malformed paths (NUL, unresolvable) stay hard-denied.
+        outside_roots = bool(violation and violation.startswith("path outside allowed roots"))
+        # A call can carry several outside operands (copy source and
+        # destination); the card must name every path the owner is being
+        # asked to admit, not only the resource operand. Callers pass the
+        # resolved outside operands; the approval still binds to the exact
+        # arguments digest, so naming them changes presentation only.
+        outside_paths = [
+            str(path) for path in (context.pop("outside_paths", None) or [])
+            if str(path).strip()
+        ]
+        if outside_roots and len(outside_paths) > 1:
+            violation = "paths outside allowed roots: " + ", ".join(outside_paths)
+        if violation and not outside_roots:
             allowed, reason = False, violation
+        elif outside_roots:
+            # The card is HIGH tier whatever the tool's own tier is, so the
+            # approval binds to the exact arguments and is never trustable
+            # into a standing grant.
+            risk = RiskLevel.HIGH
+            reason = violation
 
         # Previously granted approval for this exact action/resource/actor/risk.
         # An unverified ID is never sufficient to clear a HIGH-risk gate.
@@ -443,9 +465,12 @@ class PermissionManagerImpl:
         verified_approval = False
         if supplied_approval:
             row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (supplied_approval,))
-            if self._approval_is_valid(row, actor, action, resource, risk, current_digest) and not violation:
-                # Workspace/path restrictions are a policy floor: an approval
-                # can authorize an action but cannot waive them.
+            if self._approval_is_valid(row, actor, action, resource, risk, current_digest) and (
+                not violation or outside_roots
+            ):
+                # A verified approval for this exact action/resource/arguments
+                # is the owner saying yes to this path once; it does not widen
+                # the configured roots for any later call.
                 allowed, reason, approval_id = True, "prior approval verified", supplied_approval
                 verified_approval = True
             else:
@@ -462,10 +487,11 @@ class PermissionManagerImpl:
         if allowed and risk is RiskLevel.MEDIUM and not self.settings.security.allow_medium_risk:
             allowed, reason = False, "medium-risk actions disabled by policy"
 
-        # YOLO mode: run HIGH-risk work without ordinary prompts. Path rules,
-        # the hardline floor, deny globs and medium-risk policy still apply.
+        # YOLO mode: run HIGH-risk work without ordinary prompts, including
+        # paths outside the configured roots. The hardline floor, deny globs
+        # and medium-risk policy still apply.
         if (
-            allowed and not violation and risk is RiskLevel.HIGH and not verified_approval
+            allowed and risk is RiskLevel.HIGH and not verified_approval
             and self.settings.security.approval_mode == "off"
         ):
             allowed, reason = True, "approval mode off"
@@ -492,8 +518,12 @@ class PermissionManagerImpl:
         # one: a block is final, an ask forces an approval at any tier, and an
         # allow/preapprove can never clear HIGH without a verified approval or
         # a live grant. The precedence contract lives in leo/security/policy.py.
+        # An outside-roots call is evaluated too: it can run (approved card,
+        # approval mode off, approvals disabled), so skipping the policy layer
+        # would let an outside path switch off an operator block. Malformed
+        # paths stay hard-denied above and never reach the policy layer.
         policy_asks = False
-        if not violation:
+        if not violation or outside_roots:
             from . import policy as action_policy
 
             classify_action = getattr(
@@ -514,7 +544,12 @@ class PermissionManagerImpl:
                     "risk_reason": risk_reason_value,
                     "grant_covered": grant_applied,
                     "verified_approval": verified_approval,
-                    "path_violation": violation,
+                    # The outside-roots floor is an ask handled here, not the
+                    # policy layer's workspace-floor block: pass it as its own
+                    # flag so block/ask rows still apply while allow and
+                    # preapprove cannot waive confinement.
+                    "path_violation": None if outside_roots else violation,
+                    "outside_roots": outside_roots,
                     "command": grant_command,
                     "permissions": self,
                     "approval_mode": self.settings.security.approval_mode,
@@ -522,7 +557,23 @@ class PermissionManagerImpl:
                 },
             ) if callable(evaluate_action_policy) else None
             if policy is not None and policy.decision == "block":
+                # Final even for an outside-roots call: it outranks a verified
+                # approval, approval mode off and approvals disabled, and no
+                # card is created below because the call is no longer allowed.
                 allowed, reason = False, f"action policy: {policy.reason}"
+            elif outside_roots:
+                # Only an explicit ask row tightens the outside-roots baseline,
+                # and the one card created below satisfies both asks (it still
+                # queues in the no-card modes, as an ask row does inside the
+                # roots). Allow/preapprove/default leave the baseline alone:
+                # the card in normal mode, the owner's no-card choice otherwise,
+                # and never a minted grant (evaluate mints none outside roots).
+                if (
+                    policy is not None
+                    and getattr(policy, "rule", None) == "ask"
+                    and allowed
+                ):
+                    policy_asks = not verified_approval and not grant_applied
             elif policy is not None and policy.decision == "ask" and allowed:
                 policy_asks = not verified_approval and not grant_applied
                 if policy_asks:
@@ -536,7 +587,10 @@ class PermissionManagerImpl:
         # unclassified dev commands reach it; hardline reasons never do.
         review_answered = False
         if (
-            allowed and not grant_applied and not policy_asks and risk is RiskLevel.HIGH
+            # A model auto-review never waives confinement: an outside-roots
+            # call still gets the owner's card in smart mode.
+            allowed and not outside_roots and not grant_applied and not policy_asks
+            and risk is RiskLevel.HIGH
             and self.settings.security.high_risk_requires_approval and not verified_approval
             and self.settings.security.approval_mode == "smart"
             and self.settings.security.reviewer_enabled
@@ -620,11 +674,13 @@ class PermissionManagerImpl:
                 (
                     approval_id, created.isoformat(), deadline.isoformat(), "pending",
                     actor, action, resource, risk.value,
-                    "high-risk action requires explicit approval", actor,
+                    violation if outside_roots else "high-risk action requires explicit approval",
+                    actor,
                     json.dumps(metadata, ensure_ascii=False),
                 ),
             )
-            allowed, requires_approval, reason = False, True, "approval required"
+            allowed, requires_approval = False, True
+            reason = violation if outside_roots else "approval required"
             self._schedule_expiry(approval_id, timeout)
             if self.events:
                 emitted_command = full_command or command_preview
@@ -659,10 +715,23 @@ class PermissionManagerImpl:
                     ),
                 )
 
+        # Confinement is waived only by the owner's own no-card choices: a
+        # verified approval for this exact call, approval mode off, or
+        # high-risk approvals disabled. Grants and model auto-review are
+        # excluded above, so they can never set this.
+        confinement_waived = bool(
+            outside_roots and allowed and not requires_approval
+            and (
+                verified_approval
+                or self.settings.security.approval_mode == "off"
+                or not self.settings.security.high_risk_requires_approval
+            )
+        )
         decision = Decision(
             allowed=allowed, reason=reason, risk=risk,
             requires_approval=requires_approval, approval_id=approval_id,
             verified_approval=verified_approval,
+            confinement_waived=confinement_waived,
         )
         audit_metadata: dict[str, Any] = {}
         if verified_approval and approval_id:
