@@ -135,6 +135,35 @@ _KEYWORDS_WITH_BODY = frozenset({"if", "while", "until", "do", "then", "else", "
 _TEST_COMMANDS = frozenset({"[", "test", "[["})
 # A `timeout` duration: a number with an optional s/m/h/d suffix, or "inf".
 _TIMEOUT_DURATION = re.compile(r"^\d+(\.\d+)?[smhd]?$")
+# Builtins whose operands are variable names/assignments, not file paths.
+# Reading `export PATH="$PWD/bin:$PATH"` as an unknown program made its
+# assignment a "computed path" and asked on every PATH prepend.
+_VAR_MUTATE_BUILTINS = frozenset(
+    {"export", "local", "declare", "typeset", "readonly", "unset"}
+)
+_VAR_ASSIGN_ARG = re.compile(
+    r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?(?:\+?=.*)?$"
+)
+# Variables that change how later commands execute: dynamic-loader and
+# interpreter option injection, shell startup files, and exec hooks. Setting
+# one is not a plain assignment, however it is spelled (`export X=...`,
+# `X=... cmd`, `env X=... cmd`).
+_DANGEROUS_ENV_VARS = frozenset(
+    {
+        "BASH_ENV", "ENV", "ZDOTDIR", "IFS", "SHELLOPTS", "BASHOPTS",
+        "NODE_OPTIONS", "PYTHONSTARTUP", "RUBYOPT", "PERL5OPT",
+        "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_PAGER",
+        "LESSOPEN", "LESSCLOSE", "PAGER",
+    }
+)
+
+
+def _is_dangerous_env_var(name: str) -> bool:
+    upper = name.upper()
+    return (
+        upper in _DANGEROUS_ENV_VARS
+        or upper.startswith(("LD_", "DYLD_"))
+    )
 
 
 def _mask_quoted(text: str, *, mask_double: bool = True) -> str:
@@ -422,14 +451,16 @@ def _segment_safe(segment: str) -> bool:
         tokens.pop(0)
     if not tokens:
         return True
-    if tokens[0] == "env":
+    if _is_system_command(tokens[0], "env"):
         tokens.pop(0)
         if any(token.startswith("-") for token in tokens):
+            return False
+        if _dangerous_assignment(tokens) is not None:
             return False
         while tokens and _ENV_ASSIGN.match(tokens[0]):
             tokens.pop(0)
         if not tokens:
-            return True
+            return False
     if tokens[0] in {"command", "builtin"}:
         tokens.pop(0)
         if tokens and tokens[0] in {"-v", "-V"}:
@@ -552,12 +583,14 @@ def _git_safe(args: list[str]) -> bool:
 # so approvals said more about the allowlist's coverage than about risk.
 # ---------------------------------------------------------------------------
 
+# `env` and `xargs` are not here: they run the command after them, so that
+# inner command is tiered instead of the wrapper being waved through.
 _READ_ONLY_COMMANDS = frozenset(
     {
-        "base64", "column", "comm", "env", "free", "hostname",
+        "base64", "column", "comm", "free", "hostname",
         "id", "jq", "journalctl", "md5sum", "pgrep", "printenv", "ps", "read",
         "sha1sum",
-        "sha256sum", "ss", "type", "uname", "uptime", "xargs", "zgrep",
+        "sha256sum", "ss", "type", "uname", "uptime", "zgrep",
     }
 )
 
@@ -1403,6 +1436,10 @@ def _boundary_reason(
             or name in _DEV_TEST_TOOLS
             or name in _PACKAGE_MANAGERS
             or name in _NETWORK_TOOLS
+            or name in _VAR_MUTATE_BUILTINS
+            # Wrapper operands are assignments / an inner command, tiered by
+            # the wrapper handling, not file paths to check here.
+            or name in {"env", "xargs"}
             or name == "gh"
         )
         if not known:
@@ -2140,7 +2177,6 @@ _SIMPLE_VAR_REF = re.compile(
 )
 _NON_LITERAL_ITEM_CHARS = frozenset("$`{}*?[]")
 _MAX_LOOP_EXPANSIONS = 64
-_VAR_MUTATE_BUILTINS = frozenset({"export", "local", "declare", "typeset", "readonly", "unset"})
 
 
 class _LoopState:
@@ -2463,6 +2499,281 @@ def _loop_keyword_tier(
     return RiskLevel.LOW, f"shell keyword {keyword}"
 
 
+def _var_mutate_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
+    """Tier `export`/`local`/`declare`/`typeset`/`readonly`/`unset`.
+
+    Their operands are variable names and assignments, not file paths, so
+    `export PATH="$PWD/bin:$PATH"` is a plain assignment (MEDIUM, audited),
+    not a computed path. The rest of the command line is tiered segment by
+    segment, so what runs after the export is judged on its own merits.
+    Three shapes still ask: a bare listing form (`export` alone prints the
+    whole environment, like bare `env`), a variable that changes how later
+    commands execute (loader/startup/exec-hook variables), and operands
+    that are not names/assignments (`export $(...)`, `export -f func`).
+    """
+    operands: list[str] = []
+    flags_done = False
+    for arg in args:
+        if not flags_done and arg == "--":
+            flags_done = True
+            continue
+        if not flags_done and len(arg) > 1 and arg[0] in "-+" and arg[1:].isalpha():
+            if name != "unset" and (
+                "f" in arg[1:]
+                or "n" in arg[1:] and name in {"declare", "typeset", "local"}
+            ):
+                return (
+                    RiskLevel.HIGH,
+                    f"{name} {arg} exports a function or creates a nameref",
+                )
+            continue
+        operands.append(arg)
+    if name == "unset":
+        # Removing a variable cannot inject anything, and bare `unset`
+        # lists nothing (unlike bare `export`): both are plain mutation.
+        for operand in operands:
+            if _VAR_ASSIGN_ARG.match(operand) is None or "=" in operand:
+                return (
+                    RiskLevel.HIGH,
+                    f"unset operand is not a variable name ({operand})",
+                )
+        return RiskLevel.MEDIUM, "unset removes a shell variable"
+    if not operands:
+        return (
+            RiskLevel.HIGH,
+            f"{name} lists the whole environment (may expose credentials)",
+        )
+    for operand in operands:
+        match = _VAR_ASSIGN_ARG.match(operand)
+        if match is None:
+            return (
+                RiskLevel.HIGH,
+                f"{name} operand is not a variable assignment ({operand})",
+            )
+        if _is_dangerous_env_var(match.group(1)):
+            return (
+                RiskLevel.HIGH,
+                f"setting {match.group(1)} changes how later commands execute",
+            )
+    return RiskLevel.MEDIUM, f"{name} sets a shell variable"
+
+
+def _dangerous_assignment(tokens: list[str]) -> str | None:
+    """The first leading `NAME=value` that changes how a command executes."""
+    for token in tokens:
+        match = _ENV_ASSIGN.match(token)
+        if match is None:
+            break
+        name = token.split("=", 1)[0]
+        if _is_dangerous_env_var(name):
+            return name
+    return None
+
+
+def _strip_env_options(
+    tokens: list[str],
+) -> tuple[list[str], tuple[RiskLevel, str] | None, bool]:
+    """Strip `env` options, leaving assignments and the inner command.
+
+    Returns ``(rest, tier, chdir)``: ``tier`` is set when an option shape
+    must ask outright (``-S`` splits a string into a command line, and an
+    option this parser does not know could hide an assignment behind its
+    argument), and ``chdir`` records ``-C``/``--chdir``, which moves where
+    the inner command runs.
+    """
+    rest = list(tokens)
+    chdir = False
+    while rest:
+        arg = rest[0]
+        if arg == "--":
+            rest.pop(0)
+            break
+        if arg in {"-i", "-", "--ignore-environment", "--null", "--debug"}:
+            rest.pop(0)
+            continue
+        if arg in {"-u", "--unset", "-C", "--chdir", "-a", "--argv0"}:
+            chdir = chdir or arg in {"-C", "--chdir"}
+            rest.pop(0)
+            if rest:
+                rest.pop(0)
+            continue
+        if arg.startswith(("--unset=", "--chdir=", "--argv0=")):
+            chdir = chdir or arg.startswith("--chdir=")
+            rest.pop(0)
+            continue
+        if arg in {"-S", "--split-string"} or arg.startswith("--split-string="):
+            return rest, (
+                RiskLevel.HIGH,
+                "env -S splits a string into a command line",
+            ), chdir
+        if arg.startswith(
+            (
+                "--block-signal",
+                "--default-signal",
+                "--ignore-signal",
+                "--list-signal-handling",
+            )
+        ):
+            rest.pop(0)
+            continue
+        if len(arg) > 1 and arg[0] == "-" and arg[1] != "-":
+            # Short-option cluster: i/0/v take no argument; u/C/a take the
+            # rest of the cluster or the next token; S is handled above.
+            consumed_next = False
+            unknown = False
+            for index, char in enumerate(arg[1:], start=1):
+                if char in "i0v":
+                    continue
+                if char in "uCa":
+                    chdir = chdir or char == "C"
+                    consumed_next = index == len(arg) - 1
+                    break
+                if char == "S":
+                    return rest, (
+                        RiskLevel.HIGH,
+                        "env -S splits a string into a command line",
+                    ), chdir
+                unknown = True
+                break
+            if unknown:
+                return rest, (
+                    RiskLevel.HIGH,
+                    f"env option {arg} is not a recognised env option",
+                ), chdir
+            rest.pop(0)
+            if consumed_next and rest:
+                rest.pop(0)
+            continue
+        if arg.startswith("--"):
+            return rest, (
+                RiskLevel.HIGH,
+                f"env option {arg} is not a recognised env option",
+            ), chdir
+        break
+    return rest, None, chdir
+
+
+def _is_system_command(token: str, name: str) -> bool:
+    """True for `name` itself or its system-path spelling (`/usr/bin/env`).
+
+    Matching by basename alone would also match `./env` or `/tmp/env` — a
+    local script that happens to share the name — and wave it through as
+    the system tool. Only the bare name (resolved through PATH, like every
+    other known command) and the system directories count; any other path
+    spelling is tiered as an unrecognised program by `_path_wrapper_tier`.
+    """
+    return token == name or token in {f"/usr/bin/{name}", f"/bin/{name}"}
+
+
+def _xargs_inner(tokens: list[str]) -> list[str] | None:
+    """The command `xargs` runs, after its own options.
+
+    Returns ``[]`` when there is no inner command (bare `xargs` defaults
+    to `echo`) and ``None`` when an option shape is not recognised, so the
+    inner command cannot be bounded. Short options that take a value
+    (`-I`, `-n`, `-P`, ...) consume the rest of their cluster or the next
+    token; `-e`/`-i`/`-l` take an attached value only.
+    """
+    args = tokens[1:]
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            index += 1
+            break
+        if arg in {"--help", "--version", "--show-limits"}:
+            return []
+        if arg.startswith("--"):
+            option, attached, _ = arg.partition("=")
+            if option in {
+                "--null", "--open-tty", "--interactive", "--no-run-if-empty",
+                "--verbose", "--exit",
+            }:
+                if attached:
+                    return None
+                index += 1
+                continue
+            if option in {
+                "--arg-file", "--delimiter", "--max-lines", "--max-args",
+                "--max-procs", "--max-chars", "--process-slot-var",
+            }:
+                if not attached and index + 1 >= len(args):
+                    return None
+                index += 1 if attached else 2
+                continue
+            if option in {"--eof", "--replace"}:
+                index += 1
+                continue
+            return None
+        if len(arg) > 1 and arg[0] == "-":
+            consumed_next = False
+            recognised = True
+            for position, char in enumerate(arg[1:], start=1):
+                if char in "0oprtx":
+                    continue
+                if char in "adEILnPsJRS":
+                    consumed_next = position == len(arg) - 1
+                    break
+                if char in "eil":
+                    break
+                recognised = False
+                break
+            if not recognised:
+                return None
+            index += 2 if consumed_next else 1
+            continue
+        break
+    return args[index:]
+
+
+def _path_wrapper_tier(
+    name: str,
+    tokens: list[str],
+    settings: Settings,
+    loop_vars: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[RiskLevel, str]:
+    """Tier an `env`/`xargs` spelling at a non-system path (`./env`).
+
+    That is some other program sharing the name, not the system tool, so
+    it is never read-only: it runs audited (MEDIUM) at best, like any
+    unrecognised program. The shapes that ask for the real tool still ask
+    here — a dangerous assignment, a bare `env` listing the environment,
+    and an inner command that tiers HIGH on its own.
+    """
+    if name == "env":
+        rest, env_tier, _ = _strip_env_options(tokens[1:])
+        if env_tier is not None:
+            return env_tier
+        dangerous = _dangerous_assignment(rest)
+        if dangerous is not None:
+            return (
+                RiskLevel.HIGH,
+                f"setting {dangerous} changes how later commands execute",
+            )
+        while rest and _ENV_ASSIGN.match(rest[0]):
+            rest.pop(0)
+        if not rest:
+            return (
+                RiskLevel.HIGH,
+                f"bare {tokens[0]} may list the whole process environment "
+                "(may expose credentials)",
+            )
+        inner = rest
+    else:
+        parsed = _xargs_inner(tokens)
+        inner = parsed if parsed else []
+    if inner:
+        inner_level, inner_reason = _segment_tier(
+            shlex.join(inner), settings, loop_vars=loop_vars
+        )
+        if inner_level is RiskLevel.HIGH:
+            return inner_level, inner_reason
+    return (
+        RiskLevel.MEDIUM,
+        f"{tokens[0]} is not the system {name} command; audit it",
+    )
+
+
 def _segment_tier(
     segment: str,
     settings: Settings,
@@ -2480,6 +2791,12 @@ def _segment_tier(
         return RiskLevel.HIGH, "unparseable command"
     if not tokens:
         return RiskLevel.LOW, "empty segment"
+    dangerous = _dangerous_assignment(tokens)
+    if dangerous is not None:
+        return (
+            RiskLevel.HIGH,
+            f"setting {dangerous} changes how later commands execute",
+        )
     while tokens and _ENV_ASSIGN.match(tokens[0]):
         tokens.pop(0)
     if not tokens:
@@ -2491,18 +2808,48 @@ def _segment_tier(
         return RiskLevel.LOW, "test is read-only"
     if tokens[0] in _LOOP_KEYWORDS:
         return _loop_keyword_tier(tokens, settings, loop_vars=loop_vars)
-    if tokens[0] == "env":
-        tokens.pop(0)
-        while tokens and (_ENV_ASSIGN.match(tokens[0]) or tokens[0] == "-i"):
+    # `command`/`builtin` and `env` are prefixes, and they compose:
+    # `command env LD_PRELOAD=... ls` must reach the same dangerous-variable
+    # check as plain `env LD_PRELOAD=... ls`, so strip them in a loop
+    # rather than once each in a fixed order. `env` counts in its system
+    # path spellings too (`/usr/bin/env`); a non-system path (`./env`) is
+    # some other program and is tiered below, never waved through.
+    env_chdir = False
+    while tokens and (
+        tokens[0] in {"command", "builtin"} or _is_system_command(tokens[0], "env")
+    ):
+        prefix = tokens.pop(0)
+        if prefix in {"command", "builtin"}:
+            if tokens and tokens[0] in {"-v", "-V"}:
+                return RiskLevel.LOW, "command lookup"
+            while tokens and tokens[0] in {"-p", "--"}:
+                tokens.pop(0)
+            if not tokens:
+                return RiskLevel.LOW, "command lookup"
+            continue
+        tokens, env_tier, chdir = _strip_env_options(tokens)
+        env_chdir = env_chdir or chdir
+        if env_tier is not None:
+            return env_tier
+        dangerous = _dangerous_assignment(tokens)
+        if dangerous is not None:
+            return (
+                RiskLevel.HIGH,
+                f"setting {dangerous} changes how later commands execute",
+            )
+        while tokens and _ENV_ASSIGN.match(tokens[0]):
             tokens.pop(0)
         if not tokens:
             return RiskLevel.HIGH, "env lists the whole process environment (may expose credentials)"
-    if tokens[0] in {"command", "builtin"}:
-        tokens.pop(0)
-        if tokens and tokens[0] in {"-v", "-V"}:
-            return RiskLevel.LOW, "command lookup"
-        if not tokens:
-            return RiskLevel.LOW, "command lookup"
+    if env_chdir:
+        # The inner command runs in a directory the boundary checks never
+        # saw; tier it, but never below MEDIUM.
+        inner_level, inner_reason = _segment_tier(
+            shlex.join(tokens), settings, loop_vars=loop_vars
+        )
+        if inner_level is RiskLevel.LOW:
+            return RiskLevel.MEDIUM, "env -C changes where the command runs"
+        return inner_level, inner_reason
     if tokens[0] in {"sudo", "doas", "su"}:
         # sudo/doas/su are a privilege prefix, not the work itself: tier the
         # inner command. `sudo git status` is LOW, `sudo rm -rf /` is HIGH.
@@ -2517,6 +2864,20 @@ def _segment_tier(
         inner = _strip_timeout_prefix(tokens)
         if inner is None:
             return RiskLevel.HIGH, "timeout with no bounded command"
+        return _segment_tier(shlex.join(inner), settings, loop_vars=loop_vars)
+    if _is_system_command(tokens[0], "xargs"):
+        # xargs runs the command after its options, so tier that command:
+        # `xargs ls` is a read, `xargs env LD_PRELOAD=... ls` asks like the
+        # plain spelling. Bare xargs defaults to `echo`.
+        inner = _xargs_inner(tokens)
+        if inner is None:
+            return (
+                RiskLevel.HIGH,
+                "xargs option is not recognised, so its inner command "
+                "cannot be bounded",
+            )
+        if not inner:
+            return RiskLevel.LOW, "xargs is read-only"
         return _segment_tier(shlex.join(inner), settings, loop_vars=loop_vars)
     if tokens[0] in {"eval", "exec"} | _PRIVILEGE_TOOLS:
         return RiskLevel.HIGH, f"{tokens[0]} escalates privileges"
@@ -2544,9 +2905,25 @@ def _segment_tier(
                 f"git inspects a repository outside the workspace ({scope})",
             )
         return RiskLevel.LOW, "git read-only form"
+    var_tier: tuple[RiskLevel, str] | None = None
+    if name in _VAR_MUTATE_BUILTINS:
+        var_tier = _var_mutate_tier(name, args)
+        if var_tier[0] is RiskLevel.HIGH:
+            return var_tier
+    # An `env`/`xargs` name reaching here is a non-system path spelling
+    # (`./env`): the system spellings were consumed as wrappers above.
+    wrapper_tier: tuple[RiskLevel, str] | None = None
+    if name in {"env", "xargs"}:
+        wrapper_tier = _path_wrapper_tier(name, tokens, settings, loop_vars=loop_vars)
+        if wrapper_tier[0] is RiskLevel.HIGH:
+            return wrapper_tier
     level, boundary = _boundary_reason(name, args, segment, settings, loop_vars=loop_vars)
     if boundary:
         return level, boundary
+    if var_tier is not None:
+        return var_tier
+    if wrapper_tier is not None:
+        return wrapper_tier
     if _is_headless_local_render(name, args, settings):
         return RiskLevel.MEDIUM, f"{name} renders a local file in headless mode"
     if name == "printenv" and not args:
