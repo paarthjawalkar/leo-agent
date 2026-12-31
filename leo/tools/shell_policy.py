@@ -301,7 +301,7 @@ def _substitution_contents(text: str) -> list[str]:
 
 
 def _substitution_tier(
-    text: str, settings: Settings
+    text: str, settings: Settings, _depth: int = 0
 ) -> tuple[RiskLevel, str] | None:
     """Worst tier of the commands inside $(...) / `...`, or None if none.
 
@@ -314,7 +314,7 @@ def _substitution_tier(
         return None
     worst: tuple[RiskLevel, str] = (RiskLevel.LOW, "read-only command substitution")
     for inner in contents:
-        tier, reason = _assess_command(inner, settings)
+        tier, reason = _assess_command(inner, settings, _depth + 1)
         if tier is RiskLevel.HIGH:
             return RiskLevel.HIGH, f"command substitution runs a high-risk command ({reason})"
         if tier is RiskLevel.MEDIUM:
@@ -1977,10 +1977,224 @@ def _summarize_heredoc_script(name: str, body: str) -> str:
     return f"{name} inline heredoc script ({'; '.join(parts)})"
 
 
+_SHELLS = frozenset({"bash", "sh", "zsh"})
+# A shell wrapper inside a shell wrapper is legitimate once or twice (a login
+# shell re-entering itself); past this the nesting itself is the risk, and
+# the classifier asks instead of recursing on a crafted command line.
+_MAX_SHELL_NESTING = 8
+_INLINE_FLAG_LETTERS = {
+    "python": "c",
+    "python3": "c",
+    "node": "ep",
+    "perl": "e",
+    "ruby": "e",
+    "bash": "c",
+    "sh": "c",
+    "zsh": "c",
+}
+_INLINE_LONG_OPTIONS = {
+    "node": frozenset({"--eval", "--print"}),
+    "bash": frozenset({"--command"}),
+    "sh": frozenset({"--command"}),
+    "zsh": frozenset({"--command"}),
+}
+# Short options whose value is the rest of the cluster or the next
+# argument. Scanning past one without consuming its value would read the
+# value as the script file and miss a real inline flag after it
+# (``python3 -W ignore -c ...``, ``node -r ./setup.js -e ...``), while
+# scanning into the attached value would read ``python3 -Wc`` — a warning
+# filter named "c" — as inline code.
+_VALUE_TAKING_SHORT_OPTIONS = {
+    "python": "WX",
+    "python3": "WX",
+    "node": "rC",
+    "perl": "IMmFx",
+    "ruby": "IrCEFKx",
+    "bash": "oO",
+    "sh": "oO",
+    "zsh": "oO",
+}
+_VALUE_TAKING_LONG_OPTIONS = {
+    "python": frozenset({"--check-hash-based-pycs"}),
+    "python3": frozenset({"--check-hash-based-pycs"}),
+    "node": frozenset({
+        "--conditions", "--cpu-prof-dir", "--diagnostic-dir", "--env-file",
+        "--env-file-if-exists", "--experimental-loader", "--heap-prof-dir",
+        "--icu-data-dir", "--import", "--input-type", "--loader",
+        "--max-old-space-size", "--openssl-config", "--redirect-warnings",
+        "--report-directory", "--report-filename", "--require", "--title",
+        "--trace-event-categories", "--trace-event-file-pattern",
+        "--watch-path",
+    }),
+    "ruby": frozenset({
+        "--disable", "--dump", "--enable", "--encoding",
+        "--external-encoding", "--internal-encoding",
+    }),
+    "bash": frozenset({"--init-file", "--rcfile"}),
+    "sh": frozenset({"--init-file", "--rcfile"}),
+    "zsh": frozenset({"--init-file", "--rcfile"}),
+}
+
+
+def _has_inline_flag(name: str, args: list[str]) -> bool:
+    """True when an interpreter carries its inline-code flag as an option.
+
+    The flag usually stands alone (``-c``), but short flags combine:
+    ``bash -lc``, ``python3 -uc`` and ``perl -we`` all carry the same
+    inline code. Matching whole arguments only read those as an opaque
+    script target and asked about ordinary read-only work.
+
+    Only option position counts. The first non-option argument is a
+    script file, and everything after it belongs to that script:
+    ``python3 /etc/evil.py -uc`` runs the script with ``-uc`` as its
+    argument, so the script itself must be tiered, not waved through as
+    inline code. Options that take a value (python ``-W``/``-X``, node
+    ``-r``, shell ``-o``) consume it before the scan continues, so a
+    real inline flag after one still counts.
+    """
+    letters = _INLINE_FLAG_LETTERS.get(name, "")
+    if not letters:
+        return False
+    value_short = _VALUE_TAKING_SHORT_OPTIONS.get(name, "")
+    value_long = _VALUE_TAKING_LONG_OPTIONS.get(name, frozenset())
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            return False  # what follows is a script file, not options
+        if arg in _INLINE_LONG_OPTIONS.get(name, frozenset()):
+            return True
+        if arg.startswith("--"):
+            option, attached, _ = arg.partition("=")
+            index += 2 if not attached and option in value_long else 1
+            continue
+        if len(arg) > 1 and arg[0] == "-" and arg[1].isalnum():
+            consumed_next = False
+            for position, char in enumerate(arg[1:], start=1):
+                if char in letters:
+                    return True
+                if char in value_short:
+                    # The rest of the cluster is the attached value
+                    # (``-Wignore``, ``-MData::Dumper``); a value option
+                    # in last position takes the next argument instead.
+                    consumed_next = position == len(arg) - 1
+                    break
+                if name in {"python", "python3"} and char == "m":
+                    return False  # -m runs a module; the rest is its argv
+            index += 2 if consumed_next else 1
+            continue
+        return False  # first non-option argument is a script file
+    return False
+
+
+def _shell_inline(
+    name: str, args: list[str]
+) -> tuple[str | None, int, list[str]] | None:
+    """Parse ``bash -lc '<command>'`` into (inner, inner index, startup files).
+
+    Returns None when this is not an inline shell invocation (a script file,
+    or no ``-c`` at all). ``inner`` is None when ``-c`` has no command after
+    it. Options are walked the way the shell walks them: a short-flag
+    cluster containing ``c`` (``-lc``, ``-xc``, ``-cl``) takes the next
+    argument as the command string, ``-o``/``-O`` consume an option name,
+    and ``--rcfile``/``--init-file`` name a startup file the shell will
+    execute first. Arguments after the inner string are ``$0``/``$@``
+    parameters, not more options.
+    """
+    if name not in _SHELLS:
+        return None
+    startup_files: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            return None  # what follows is a script file, not options
+        if arg in {"--rcfile", "--init-file"}:
+            if index + 1 >= len(args):
+                return None
+            startup_files.append(args[index + 1])
+            index += 2
+            continue
+        if arg.startswith(("--rcfile=", "--init-file=")):
+            startup_files.append(arg.split("=", 1)[1])
+            index += 1
+            continue
+        if arg == "--command":
+            if index + 1 >= len(args):
+                return None, index, startup_files
+            return args[index + 1], index + 1, startup_files
+        if arg.startswith("--"):
+            index += 1  # --login, --noprofile, --norc, --posix, ...
+            continue
+        if re.fullmatch(r"[-+][A-Za-z]+", arg):
+            cluster = arg[1:]
+            if "c" in cluster:
+                if index + 1 >= len(args):
+                    return None, index, startup_files
+                return args[index + 1], index + 1, startup_files
+            if "o" in cluster or "O" in cluster:
+                index += 2  # -o pipefail: the next argument is the option name
+                continue
+            index += 1
+            continue
+        return None  # first non-option argument is a script file
+    return None
+
+
+def _shell_inline_tier(
+    name: str,
+    args: list[str],
+    segment: str,
+    settings: Settings,
+    _depth: int = 0,
+) -> tuple[RiskLevel, str] | None:
+    """Tier ``bash -lc '<command>'`` by tiering the command inside it.
+
+    The inner string is fully visible, so it is judged as a command line,
+    not as a script filename (the old "opaque target" card) or as a path
+    argument (the old "computed path" card when it mentioned a variable).
+    A HIGH inner command stays HIGH — wrapping ``rm`` in ``bash -c`` must
+    not lower its tier — and anything else keeps a MEDIUM floor, matching
+    the long-standing ``bash -l -c`` behaviour: a login shell reads startup
+    files, so the run is audited even when the inner command only reads.
+    """
+    parsed = _shell_inline(name, args)
+    if parsed is None:
+        return None
+    inner, inner_index, startup_files = parsed
+    if inner is None:
+        return RiskLevel.HIGH, f"{name} -c with no command to run"
+    if _depth >= _MAX_SHELL_NESTING:
+        return RiskLevel.HIGH, f"{name} inline shell nested too deeply to classify"
+    for startup in startup_files:
+        outside = _outside_path_reason([startup], settings)
+        if outside:
+            return (
+                RiskLevel.HIGH,
+                f"{name} startup file is not reviewable ({startup})",
+            )
+    inner_level, inner_reason = _assess_command(inner, settings, _depth + 1)
+    if inner_level is RiskLevel.HIGH:
+        return RiskLevel.HIGH, f"{name} inline shell: {inner_reason}"
+    # Boundary checks still apply to the wrapper itself (a credential named
+    # anywhere in the segment, a startup file), but the inner string and
+    # the $0/$@ parameters after it are not path arguments of the shell.
+    level, boundary = _boundary_reason(name, args[:inner_index], segment, settings)
+    if boundary:
+        return level, boundary
+    if startup_files:
+        return (
+            RiskLevel.MEDIUM,
+            f"{name} inline shell with startup file "
+            f"{PurePath(startup_files[0]).name}: {inner_reason}",
+        )
+    return RiskLevel.MEDIUM, f"{name} inline shell: {inner_reason}"
+
+
 def _script_tier(
     name: str, args: list[str], settings: Settings
 ) -> tuple[RiskLevel, str]:
-    if any(arg in {"-c", "-e", "-p", "--eval", "--command"} for arg in args):
+    if _has_inline_flag(name, args):
         return RiskLevel.MEDIUM, f"{name} evaluates arbitrary inline code"
     if args and args[0] == "-m":
         module = args[1] if len(args) > 1 else "?"
@@ -2472,6 +2686,7 @@ def _loop_keyword_tier(
     tokens: list[str],
     settings: Settings,
     loop_vars: dict[str, tuple[str, ...]] | None = None,
+    _depth: int = 0,
 ) -> tuple[RiskLevel, str]:
     """Tier a segment that starts with shell grammar rather than a program.
 
@@ -2495,7 +2710,9 @@ def _loop_keyword_tier(
     if keyword in _KEYWORDS_WITH_BODY:
         if not rest:
             return RiskLevel.LOW, f"shell keyword {keyword}"
-        return _segment_tier(shlex.join(rest), settings, loop_vars=loop_vars)
+        return _segment_tier(
+            shlex.join(rest), settings, loop_vars=loop_vars, _depth=_depth + 1
+        )
     return RiskLevel.LOW, f"shell keyword {keyword}"
 
 
@@ -2731,6 +2948,7 @@ def _path_wrapper_tier(
     tokens: list[str],
     settings: Settings,
     loop_vars: dict[str, tuple[str, ...]] | None = None,
+    _depth: int = 0,
 ) -> tuple[RiskLevel, str]:
     """Tier an `env`/`xargs` spelling at a non-system path (`./env`).
 
@@ -2764,7 +2982,7 @@ def _path_wrapper_tier(
         inner = parsed if parsed else []
     if inner:
         inner_level, inner_reason = _segment_tier(
-            shlex.join(inner), settings, loop_vars=loop_vars
+            shlex.join(inner), settings, loop_vars=loop_vars, _depth=_depth + 1
         )
         if inner_level is RiskLevel.HIGH:
             return inner_level, inner_reason
@@ -2778,7 +2996,10 @@ def _segment_tier(
     segment: str,
     settings: Settings,
     loop_vars: dict[str, tuple[str, ...]] | None = None,
+    _depth: int = 0,
 ) -> tuple[RiskLevel, str]:
+    if _depth > 32:
+        return RiskLevel.HIGH, "command nested too deeply to classify"
     # A heredoc body is code, not shell words: an apostrophe in a comment
     # would make shlex fail, and the body words would be tiered as paths.
     # Strip the body for tokenising and judge it on its own below; the
@@ -2807,7 +3028,7 @@ def _segment_tier(
         # `test` is already LOW for the same reason.
         return RiskLevel.LOW, "test is read-only"
     if tokens[0] in _LOOP_KEYWORDS:
-        return _loop_keyword_tier(tokens, settings, loop_vars=loop_vars)
+        return _loop_keyword_tier(tokens, settings, loop_vars=loop_vars, _depth=_depth)
     # `command`/`builtin` and `env` are prefixes, and they compose:
     # `command env LD_PRELOAD=... ls` must reach the same dangerous-variable
     # check as plain `env LD_PRELOAD=... ls`, so strip them in a loop
@@ -2845,7 +3066,7 @@ def _segment_tier(
         # The inner command runs in a directory the boundary checks never
         # saw; tier it, but never below MEDIUM.
         inner_level, inner_reason = _segment_tier(
-            shlex.join(tokens), settings, loop_vars=loop_vars
+            shlex.join(tokens), settings, loop_vars=loop_vars, _depth=_depth + 1
         )
         if inner_level is RiskLevel.LOW:
             return RiskLevel.MEDIUM, "env -C changes where the command runs"
@@ -2856,7 +3077,9 @@ def _segment_tier(
         inner = _strip_privilege_prefix(tokens)
         if inner is None:
             return RiskLevel.HIGH, f"{tokens[0]} with no bounded command escalates privileges"
-        return _segment_tier(shlex.join(inner), settings, loop_vars=loop_vars)
+        return _segment_tier(
+            shlex.join(inner), settings, loop_vars=loop_vars, _depth=_depth + 1
+        )
     if tokens[0] == "timeout":
         # timeout is a time-box wrapper, not the work itself: tier the inner
         # command. `timeout 160 python -m pytest` is LOW; `timeout 10 rm -rf /`
@@ -2864,7 +3087,9 @@ def _segment_tier(
         inner = _strip_timeout_prefix(tokens)
         if inner is None:
             return RiskLevel.HIGH, "timeout with no bounded command"
-        return _segment_tier(shlex.join(inner), settings, loop_vars=loop_vars)
+        return _segment_tier(
+            shlex.join(inner), settings, loop_vars=loop_vars, _depth=_depth + 1
+        )
     if _is_system_command(tokens[0], "xargs"):
         # xargs runs the command after its options, so tier that command:
         # `xargs ls` is a read, `xargs env LD_PRELOAD=... ls` asks like the
@@ -2878,11 +3103,20 @@ def _segment_tier(
             )
         if not inner:
             return RiskLevel.LOW, "xargs is read-only"
-        return _segment_tier(shlex.join(inner), settings, loop_vars=loop_vars)
+        return _segment_tier(
+            shlex.join(inner), settings, loop_vars=loop_vars, _depth=_depth + 1
+        )
     if tokens[0] in {"eval", "exec"} | _PRIVILEGE_TOOLS:
         return RiskLevel.HIGH, f"{tokens[0]} escalates privileges"
     name = PurePath(tokens[0]).name
     args = tokens[1:]
+    # A shell `-c` string is a command line, not a script filename or a path
+    # argument: tier what is inside it before the boundary path check can
+    # read `bash -lc 'ls $HOME'` as a computed path. The helper still runs
+    # the boundary checks that apply to the wrapper itself.
+    shell_inline = _shell_inline_tier(name, args, segment, settings, _depth)
+    if shell_inline is not None:
+        return shell_inline
     # An unsafe git global option outranks the read-only verdict: `-c` injects
     # config (e.g. core.fsmonitor, which `git status` executes) and the
     # --git-dir/--work-tree family relocates the repository, so neither the
@@ -2914,7 +3148,9 @@ def _segment_tier(
     # (`./env`): the system spellings were consumed as wrappers above.
     wrapper_tier: tuple[RiskLevel, str] | None = None
     if name in {"env", "xargs"}:
-        wrapper_tier = _path_wrapper_tier(name, tokens, settings, loop_vars=loop_vars)
+        wrapper_tier = _path_wrapper_tier(
+            name, tokens, settings, loop_vars=loop_vars, _depth=_depth
+        )
         if wrapper_tier[0] is RiskLevel.HIGH:
             return wrapper_tier
     level, boundary = _boundary_reason(name, args, segment, settings, loop_vars=loop_vars)
@@ -3014,8 +3250,12 @@ def assess_command(command: str, settings: Settings) -> tuple[RiskLevel, RiskRea
     return risk, RiskReason(reason, trustable=risk is not RiskLevel.HIGH)
 
 
-def _assess_command(command: str, settings: Settings) -> tuple[RiskLevel, str]:
+def _assess_command(
+    command: str, settings: Settings, _depth: int = 0
+) -> tuple[RiskLevel, str]:
     """Classify one shell command line before the trust flag is attached."""
+    if _depth > 32:
+        return RiskLevel.HIGH, "command nested too deeply to classify"
     shell = settings.security
     if not shell.shell_enabled:
         return RiskLevel.HIGH, "shell disabled by security.shell_enabled"
@@ -3033,7 +3273,7 @@ def _assess_command(command: str, settings: Settings) -> tuple[RiskLevel, str]:
     # inner command. Read-only inner work (e.g. $(gh repo view ...)) does not
     # ask; a write or destructive inner command still does. A MEDIUM inner
     # command sets the floor below; the outer command is tiered after it.
-    sub = _substitution_tier(text, settings)
+    sub = _substitution_tier(text, settings, _depth)
     if sub is not None and sub[0] is RiskLevel.HIGH:
         return sub
     sub_floor = sub[0] if sub is not None else RiskLevel.LOW
@@ -3071,7 +3311,9 @@ def _assess_command(command: str, settings: Settings) -> tuple[RiskLevel, str]:
             )
             if outside:
                 return RiskLevel.HIGH, outside
-        tier, reason = _segment_tier(segment, settings, loop_vars=loop_vars)
+        tier, reason = _segment_tier(
+            segment, settings, loop_vars=loop_vars, _depth=_depth
+        )
         if tier is RiskLevel.HIGH:
             return RiskLevel.HIGH, reason
         if tier is RiskLevel.MEDIUM:
