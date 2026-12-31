@@ -135,14 +135,31 @@ def test_serve_allows_loopback_without_token(monkeypatch, fake_uvicorn, host: st
     assert fake_uvicorn[0][1]["host"] == host.strip()
 
 
-def test_serve_rejects_out_of_range_port(monkeypatch, fake_uvicorn) -> None:
+@pytest.mark.parametrize("port", ["0", "-1", "70000"])
+def test_serve_rejects_out_of_range_port(monkeypatch, fake_uvicorn, port: str) -> None:
     _no_token(monkeypatch)
-    result = _invoke("serve", "--host", "127.0.0.1", "--port", "70000")
-    assert result.exit_code != 0
+    result = _invoke("serve", "--host", "127.0.0.1", "--port", port)
+    assert result.exit_code == 2
     body = _json(result)
     assert body["ok"] is False
-    assert "invalid port" in body["error"]
+    assert f"invalid port: {port}" in body["error"]
     assert fake_uvicorn == []
+
+
+@pytest.mark.parametrize("port", ["0", "-1", "70000"])
+def test_gateway_run_rejects_out_of_range_port(monkeypatch, port: str) -> None:
+    started: list[Any] = []
+
+    def fake_run_gateway(**kwargs: Any) -> None:
+        started.append(kwargs)
+
+    monkeypatch.setattr("leo.gateway.server.run_gateway", fake_run_gateway)
+    result = _invoke("gateway", "run", "--port", port)
+    assert result.exit_code == 2
+    body = _json(result)
+    assert body["ok"] is False
+    assert f"invalid port: {port}" in body["error"]
+    assert started == []
 
 
 # ---------------------------------------------------------------------------

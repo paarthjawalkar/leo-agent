@@ -736,7 +736,7 @@ def serve(
             raise typer.BadParameter(
                 "refusing a non-loopback bind without LEO_API_TOKEN; set it before exposing the API"
             )
-    effective_port = port or settings.server.port
+    effective_port = port if port is not None else settings.server.port
     if not 1 <= effective_port <= 65535:
         fail(f"invalid port: {effective_port} (expected 1-65535)", code=2)
     if no_inbound:
@@ -789,6 +789,8 @@ def gateway_run(
     port: int = typer.Option(8766, help="bind port"),
 ) -> None:
     """Run the gateway: channel adapters, durable queue, local API."""
+    if not 1 <= port <= 65535:
+        fail(f"invalid port: {port} (expected 1-65535)", code=2)
     _require_loopback(host)
     from ..gateway.server import run_gateway
 
