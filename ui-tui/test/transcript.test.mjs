@@ -431,6 +431,41 @@ test("wrapSegments preserves ASCII wrapping byte-identically", () => {
   assert.deepEqual(wrapSegments("a\n\nb", 10), ["a", "", "b"]);
 });
 
+// Painted width of ASCII text: a tab advances to the next stop of 8 cells, as the terminal does.
+const paintedWidth = (text) => {
+  let column = 0;
+  for (const ch of text) {
+    column += ch === "\t" ? 8 - (column % 8) : displayWidth(ch);
+  }
+  return column;
+};
+
+test("wrapSegments prices a tab at the tab stop from its column", () => {
+  // A tab has no width of its own: it advances to the next stop of 8 cells from where it starts.
+  const indented = wrapSegments("\t" + "x".repeat(19), 20);
+  assert.deepEqual(indented, [" ".repeat(8) + "x".repeat(12), "x".repeat(7)]);
+  assert.ok(indented.every((seg) => !seg.includes("\t")), JSON.stringify(indented));
+  assert.ok(indented.every((seg) => paintedWidth(seg) <= 20), JSON.stringify(indented));
+
+  // A tab near the wrap edge is priced by the column it starts at, not as zero.
+  const nearEdge = wrapSegments("abcdef\txxxx", 10);
+  assert.deepEqual(nearEdge, ["abcdef  ", "xxxx"]);
+  assert.ok(nearEdge.every((seg) => !seg.includes("\t")), JSON.stringify(nearEdge));
+  assert.equal(nearEdge.reduce((sum, seg) => sum + paintedWidth(seg), 0), 12);
+});
+
+test("flattenDisplay keeps a tab-indented line inside the width", () => {
+  const lines = flattenDisplay(
+    [{ type: "row", row: { ...row("t1", "user", "\tindented line that wraps"), done: true } }],
+    20,
+  );
+  const texts = lines.filter((line) => line.type === "text").map((line) => line.text);
+  assert.ok(texts.every((text) => !text.includes("\t")), JSON.stringify(texts));
+  assert.ok(texts.every((text) => paintedWidth(text) <= 20), JSON.stringify(texts));
+  assert.ok(texts.every((text) => text.trim().length > 0), JSON.stringify(texts));
+  assert.ok(texts.some((text) => text.includes("indented")), JSON.stringify(texts));
+});
+
 test("markdownLineText measures wide role prefixes by terminal cell width", () => {
   const leading = flattenDisplay(
     [{ type: "row", row: { ...row("a1", "assistant", "---\n\nHello"), done: true } }],

@@ -235,6 +235,32 @@ function splitAtWidth(text: string, limit: number): [string, string] {
   return [head, text.slice(offset)];
 }
 
+/** The column a tab advances to: the next multiple of this many cells. Eight is the default of most terminals. */
+const TAB_STOP = 8;
+
+/**
+ * Replace each tab with the spaces it paints, counted from `column`.
+ *
+ * A tab has no width of its own. It advances to the next tab stop from the column where it starts,
+ * so its cost depends on the text in front of it. Only whitespace runs are expanded here, where
+ * every character is one cell wide.
+ */
+function expandTabs(text: string, column: number): string {
+  let out = "";
+  let col = column;
+  for (const ch of text) {
+    if (ch === "\t") {
+      const spaces = TAB_STOP - (col % TAB_STOP);
+      out += " ".repeat(spaces);
+      col += spaces;
+    } else {
+      out += ch;
+      col += 1;
+    }
+  }
+  return out;
+}
+
 /**
  * Greedy word wrap into terminal-width segments.
  *
@@ -255,8 +281,10 @@ export function wrapSegments(text: string, width: number): string[] {
     }
     let current = "";
     let currentWidth = 0;
-    for (const token of paragraph.split(/(\s+)/)) {
-      if (!token) continue;
+    for (const raw of paragraph.split(/(\s+)/)) {
+      if (!raw) continue;
+      // A tab paints up to the next tab stop, so price it from the column it starts at.
+      const token = raw.includes("\t") ? expandTabs(raw, current ? currentWidth : 0) : raw;
       let rest = token;
       let restWidth = displayWidth(rest);
       while (restWidth > limit) {
@@ -277,6 +305,12 @@ export function wrapSegments(text: string, width: number): string[] {
       } else if (currentWidth + restWidth <= limit) {
         current += rest;
         currentWidth += restWidth;
+      } else if (!current.trim()) {
+        // Keep the indent with the text it indents instead of leaving it on a line of its own.
+        const [head, tail] = splitAtWidth(current + rest, limit);
+        out.push(head);
+        current = tail.replace(/^\s+/, "");
+        currentWidth = displayWidth(current);
       } else {
         out.push(current);
         current = rest.replace(/^\s+/, "");
