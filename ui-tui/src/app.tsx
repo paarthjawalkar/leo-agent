@@ -1948,7 +1948,18 @@ export function App({
                   italic={block.kind === "quote"}
                   wrap="wrap"
                 >
-                  {body}
+                  {line.spans
+                    ? line.spans.map((span, spanIndex) => (
+                        <Text
+                          key={`${line.id}-s${spanIndex}`}
+                          bold={span.bold}
+                          italic={span.italic}
+                          color={span.code ? palette.accent : undefined}
+                        >
+                          {span.text}
+                        </Text>
+                      ))
+                    : body}
                   {block.live && line.last ? (
                     <Text color={palette.accent}>▌</Text>
                   ) : null}
