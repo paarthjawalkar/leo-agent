@@ -68,7 +68,12 @@ export function graphemeWidth(segment: string): number {
   return cp !== undefined && isWideCodePoint(cp) ? 2 : 1;
 }
 
-/** Terminal cell width of `text` (handles CJK wide glyphs, emoji, and marks). */
+/**
+ * Terminal cell width of `text` (handles CJK wide glyphs, emoji, and marks).
+ *
+ * A tab counts as zero here. Its cost depends on the column it starts at, so the wrapping code
+ * expands tabs to the next tab stop before it measures.
+ */
 export function displayWidth(text: string): number {
   if (!text) return 0;
   if (ASCII_PRINTABLE.test(text)) return text.length;
