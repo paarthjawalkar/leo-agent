@@ -470,6 +470,96 @@ test("flattenDisplay paints headings and bullets without their markdown markers"
   assert.ok(!texts.some((t) => /^\s*[-*+]\s/.test(t)), JSON.stringify(texts));
 });
 
+test("flattenDisplay turns inline emphasis into spans without its markers", () => {
+  const text = "This is **bold**, *italic*, and `code` here.";
+  const lines = flattenDisplay(
+    [{ type: "row", row: { ...row("i1", "assistant", text), done: true } }],
+    80,
+  );
+  const md = lines.filter((line) => line.type === "markdown");
+  const plain = md.map((line) => line.text).join("");
+  assert.equal(plain, "LEO: This is bold, italic, and code here.");
+  const spans = md.flatMap((line) => line.spans ?? []);
+  assert.ok(spans.some((span) => span.bold && span.text === "bold"), JSON.stringify(spans));
+  assert.ok(spans.some((span) => span.italic && span.text === "italic"), JSON.stringify(spans));
+  assert.ok(spans.some((span) => span.code && span.text === "code"), JSON.stringify(spans));
+});
+
+test("flattenDisplay keeps inline emphasis inside a narrow width", () => {
+  const text = "**a bold run that has to wrap across lines** and `some code` at the end";
+  for (const width of [20, 28]) {
+    const lines = flattenDisplay(
+      [{ type: "row", row: { ...row("i2", "assistant", text), done: true } }],
+      width,
+    );
+    const md = lines.filter((line) => line.type === "markdown");
+    assert.ok(md.every((line) => displayWidth(line.text) <= width), JSON.stringify(md.map((l) => l.text)));
+    const plain = md.map((line) => line.text).join("");
+    assert.ok(!plain.includes("*") && !plain.includes("`"), plain);
+    for (const line of md) {
+      if (!line.spans) continue;
+      assert.equal(line.spans.map((span) => span.text).join(""), line.text);
+    }
+    assert.ok(md.some((line) => (line.spans ?? []).some((span) => span.bold)), JSON.stringify(md.map((l) => l.spans)));
+  }
+});
+
+test("flattenDisplay keeps underscores in identifiers, paths and URLs", () => {
+  const samples = [
+    "see leo_agent_test_file and foo_bar_baz end",
+    "https://example.com/a_b_c_d",
+    "C:\\Users\\me\\my_dir\\a_b.txt",
+  ];
+  for (const sample of samples) {
+    const lines = flattenDisplay(
+      [{ type: "row", row: { ...row("u1", "assistant", sample), done: true } }],
+      120,
+    );
+    const md = lines.filter((line) => line.type === "markdown");
+    assert.equal(md.map((line) => line.text).join(""), `LEO: ${sample}`, sample);
+    assert.ok(!md.some((line) => line.spans), JSON.stringify(md.map((l) => l.spans)));
+  }
+
+  // An underscore at a word boundary is still emphasis.
+  const emphasised = flattenDisplay(
+    [{ type: "row", row: { ...row("u2", "assistant", "an _italic_ word"), done: true } }],
+    120,
+  );
+  const spans = emphasised.filter((line) => line.type === "markdown").flatMap((line) => line.spans ?? []);
+  assert.ok(spans.some((span) => span.italic && span.text === "italic"), JSON.stringify(spans));
+});
+
+test("flattenDisplay keeps nested emphasis styled", () => {
+  const lines = flattenDisplay(
+    [{ type: "row", row: { ...row("n1", "assistant", "**bold *italic* end** and ***both***"), done: true } }],
+    120,
+  );
+  const md = lines.filter((line) => line.type === "markdown");
+  const text = md.map((line) => line.text).join("");
+  assert.equal(text, "LEO: bold italic end and both");
+  const spans = md.flatMap((line) => line.spans ?? []);
+  assert.ok(spans.some((span) => span.bold && span.italic && span.text === "italic"), JSON.stringify(spans));
+  assert.ok(spans.some((span) => span.bold && span.italic && span.text === "both"), JSON.stringify(spans));
+  assert.ok(spans.some((span) => span.bold && !span.italic && span.text === "bold "), JSON.stringify(spans));
+});
+
+test("flattenDisplay leaves an unclosed marker and a code block literal", () => {
+  const unclosed = flattenDisplay(
+    [{ type: "row", row: { ...row("i3", "assistant", "a **bold with no end"), done: true } }],
+    80,
+  );
+  const unclosedText = unclosed.filter((line) => line.type === "markdown").map((line) => line.text).join("");
+  assert.equal(unclosedText, "LEO: a **bold with no end");
+
+  const block = flattenDisplay(
+    [{ type: "row", row: { ...row("i4", "assistant", "```\nconst x = **a**;\n```"), done: true } }],
+    60,
+  );
+  const blockLines = block.filter((line) => line.type === "markdown");
+  assert.ok(blockLines.some((line) => line.text.includes("**a**")), JSON.stringify(blockLines.map((l) => l.text)));
+  assert.ok(!blockLines.some((line) => line.spans), JSON.stringify(blockLines.map((l) => l.spans)));
+});
+
 test("flattenDisplay keeps a heading and a bullet inside a narrow width", () => {
   const text = "## A heading that is longer than the width\n\n- a bullet item that is longer than the width";
   for (const width of [16, 24]) {

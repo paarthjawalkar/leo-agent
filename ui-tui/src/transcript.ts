@@ -193,6 +193,14 @@ export function lastUserPrompt(rows: Row[]): string {
   return "";
 }
 
+/** One run of text on a painted line that shares a style. */
+export interface InlineSpan {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  code?: boolean;
+}
+
 export type FlatLine =
   | { type: "text"; id: string; row: Row; text: string; height: 1 }
   | { type: "separator"; id: string; height: 1 }
@@ -209,6 +217,8 @@ export type FlatLine =
       row: Row;
       block: MarkdownBlock;
       text: string;
+      /** Styled runs of `text`, when the line carries inline emphasis. */
+      spans?: InlineSpan[];
       last: boolean;
       height: 1;
     };
@@ -339,6 +349,100 @@ function listLineText(line: string): string {
   return `${indent}${bullet} ${body}`;
 }
 
+const BOLD = 1;
+const ITALIC = 2;
+const CODE = 4;
+
+/** A word character for the boundary rule: a letter, a digit or an underscore. */
+const WORD_CHAR = /[\p{L}\p{N}_]/u;
+
+/** 0 for plain text, or a mix of BOLD, ITALIC and CODE. */
+type InlineStyle = number;
+
+interface InlineRule {
+  pattern: RegExp;
+  style: number;
+  /** True when the marker is emphasis only at a word boundary, as an underscore is. */
+  wordStart: boolean;
+}
+
+const INLINE_RULES: InlineRule[] = [
+  { pattern: /^`([^`]+)`/, style: CODE, wordStart: false },
+  { pattern: /^\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/, style: BOLD | ITALIC, wordStart: false },
+  { pattern: /^\*\*(?=\S)([\s\S]*?\S)\*\*/, style: BOLD, wordStart: false },
+  { pattern: /^__(?=\S)([\s\S]*?\S)__(?!\w)/, style: BOLD, wordStart: true },
+  { pattern: /^\*(?=\S)([\s\S]*?\S)\*/, style: ITALIC, wordStart: false },
+  { pattern: /^_(?=\S)([\s\S]*?\S)_(?!\w)/, style: ITALIC, wordStart: true },
+];
+
+/**
+ * Split a line into the text a person reads and the style of each character.
+ *
+ * The markers leave the text, so wrapping measures what is painted. An unclosed marker stays as
+ * literal text, which keeps a half-streamed `**` from swallowing the rest of the message. An
+ * underscore opens emphasis only at a word boundary, so a snake_case name, a Windows path and a
+ * URL keep their underscores.
+ */
+function parseInline(line: string, base = 0): { plain: string; styles: InlineStyle[] } {
+  let plain = "";
+  const styles: InlineStyle[] = [];
+  const push = (text: string, style: InlineStyle) => {
+    plain += text;
+    for (let position = 0; position < text.length; position += 1) styles.push(style);
+  };
+  let index = 0;
+  while (index < line.length) {
+    const rest = line.slice(index);
+    const atWordStart = index === 0 || !WORD_CHAR.test(line[index - 1]);
+    let matched = false;
+    for (const rule of INLINE_RULES) {
+      if (rule.wordStart && !atWordStart) continue;
+      const hit = rest.match(rule.pattern);
+      if (!hit) continue;
+      if (rule.style === CODE) {
+        push(hit[1], base | CODE);
+      } else {
+        // Nested emphasis keeps both styles, as in **bold *italic* end**.
+        const inner = parseInline(hit[1], base | rule.style);
+        plain += inner.plain;
+        styles.push(...inner.styles);
+      }
+      index += hit[0].length;
+      matched = true;
+      break;
+    }
+    if (matched) continue;
+    push(line[index], base);
+    index += 1;
+  }
+  return { plain, styles };
+}
+
+/**
+ * The styled runs of one wrapped segment, given the style of every character of the full line and
+ * the offset where the segment starts.
+ */
+function segmentSpans(
+  text: string,
+  styles: InlineStyle[],
+  start: number,
+): InlineSpan[] | undefined {
+  const runs: Array<{ style: InlineStyle; text: string }> = [];
+  for (let position = 0; position < text.length; position += 1) {
+    const style = styles[start + position] ?? 0;
+    const last = runs[runs.length - 1];
+    if (last && last.style === style) last.text += text[position];
+    else runs.push({ style, text: text[position] });
+  }
+  if (runs.every((run) => run.style === 0)) return undefined;
+  return runs.map((run) => ({
+    text: run.text,
+    ...(run.style & BOLD ? { bold: true } : {}),
+    ...(run.style & ITALIC ? { italic: true } : {}),
+    ...(run.style & CODE ? { code: true } : {}),
+  }));
+}
+
 /**
  * Expand display entries into the exact painted lines.
  *
@@ -391,20 +495,35 @@ export function flattenDisplay(
         const lines = String(block.text ?? "").split("\n");
         lines.forEach((line, lineIndex) => {
           // A heading paints bold and in its own colour, so it carries no `#` marker.
-          const text = block.kind === "list" ? listLineText(line) : line;
+          const marked = block.kind === "list" ? listLineText(line) : line;
+          // A code block keeps its markers: what is inside a fence is the code itself.
+          const { plain, styles } =
+            block.kind === "code"
+              ? { plain: marked, styles: [] as InlineStyle[] }
+              : parseInline(marked);
           const blockPrefix =
             block.kind === "code" ? "  " : block.kind === "quote" ? "│ " : "";
           const prefix =
             (firstLine ? rowPrefix(entry.row.kind, labels) : "") + blockPrefix;
           firstLine = false;
-          const segments = wrapSegments(prefix + text, width);
+          const full = prefix + plain;
+          const lineStyles: InlineStyle[] = [
+            ...new Array<InlineStyle>(prefix.length).fill(0),
+            ...styles,
+          ];
+          const segments = wrapSegments(full, width);
+          let cursor = 0;
           segments.forEach((segment, segmentIndex) => {
+            const found = full.indexOf(segment, cursor);
+            const start = found >= 0 ? found : cursor;
+            cursor = start + segment.length;
             out.push({
               type: "markdown",
               id: `${entry.row.id}-${block.id}-${lineIndex}-${segmentIndex}`,
               row: entry.row,
               block,
               text: segment,
+              spans: segmentSpans(segment, lineStyles, start),
               last:
                 lineIndex === lines.length - 1 &&
                 segmentIndex === segments.length - 1,
