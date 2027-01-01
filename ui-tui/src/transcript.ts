@@ -349,53 +349,73 @@ function listLineText(line: string): string {
   return `${indent}${bullet} ${body}`;
 }
 
-const INLINE_CODE = /^`([^`]+)`/;
-const INLINE_BOLD = /^(\*\*|__)(?=\S)([\s\S]*?\S)\1/;
-const INLINE_ITALIC = /^(\*|_)(?=\S)([\s\S]*?\S)\1/;
+const BOLD = 1;
+const ITALIC = 2;
+const CODE = 4;
 
-/** 0 plain, 1 bold, 2 italic, 3 code. */
-type InlineStyle = 0 | 1 | 2 | 3;
+/** A word character for the boundary rule: a letter, a digit or an underscore. */
+const WORD_CHAR = /[\p{L}\p{N}_]/u;
+
+/** 0 for plain text, or a mix of BOLD, ITALIC and CODE. */
+type InlineStyle = number;
+
+interface InlineRule {
+  pattern: RegExp;
+  style: number;
+  /** True when the marker is emphasis only at a word boundary, as an underscore is. */
+  wordStart: boolean;
+}
+
+const INLINE_RULES: InlineRule[] = [
+  { pattern: /^`([^`]+)`/, style: CODE, wordStart: false },
+  { pattern: /^\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/, style: BOLD | ITALIC, wordStart: false },
+  { pattern: /^\*\*(?=\S)([\s\S]*?\S)\*\*/, style: BOLD, wordStart: false },
+  { pattern: /^__(?=\S)([\s\S]*?\S)__(?!\w)/, style: BOLD, wordStart: true },
+  { pattern: /^\*(?=\S)([\s\S]*?\S)\*/, style: ITALIC, wordStart: false },
+  { pattern: /^_(?=\S)([\s\S]*?\S)_(?!\w)/, style: ITALIC, wordStart: true },
+];
 
 /**
  * Split a line into the text a person reads and the style of each character.
  *
  * The markers leave the text, so wrapping measures what is painted. An unclosed marker stays as
- * literal text, which keeps a half-streamed `**` from swallowing the rest of the message.
+ * literal text, which keeps a half-streamed `**` from swallowing the rest of the message. An
+ * underscore opens emphasis only at a word boundary, so a snake_case name, a Windows path and a
+ * URL keep their underscores.
  */
-function parseInline(line: string): { plain: string; styles: InlineStyle[] } {
-  const chars: string[] = [];
+function parseInline(line: string, base = 0): { plain: string; styles: InlineStyle[] } {
+  let plain = "";
   const styles: InlineStyle[] = [];
   const push = (text: string, style: InlineStyle) => {
-    for (const ch of text) {
-      chars.push(ch);
-      styles.push(style);
-    }
+    plain += text;
+    for (let position = 0; position < text.length; position += 1) styles.push(style);
   };
   let index = 0;
   while (index < line.length) {
     const rest = line.slice(index);
-    const code = rest.match(INLINE_CODE);
-    if (code) {
-      push(code[1], 3);
-      index += code[0].length;
-      continue;
+    const atWordStart = index === 0 || !WORD_CHAR.test(line[index - 1]);
+    let matched = false;
+    for (const rule of INLINE_RULES) {
+      if (rule.wordStart && !atWordStart) continue;
+      const hit = rest.match(rule.pattern);
+      if (!hit) continue;
+      if (rule.style === CODE) {
+        push(hit[1], base | CODE);
+      } else {
+        // Nested emphasis keeps both styles, as in **bold *italic* end**.
+        const inner = parseInline(hit[1], base | rule.style);
+        plain += inner.plain;
+        styles.push(...inner.styles);
+      }
+      index += hit[0].length;
+      matched = true;
+      break;
     }
-    const bold = rest.match(INLINE_BOLD);
-    if (bold) {
-      push(bold[2], 1);
-      index += bold[0].length;
-      continue;
-    }
-    const italic = rest.match(INLINE_ITALIC);
-    if (italic) {
-      push(italic[2], 2);
-      index += italic[0].length;
-      continue;
-    }
-    push(line[index], 0);
+    if (matched) continue;
+    push(line[index], base);
     index += 1;
   }
-  return { plain: chars.join(""), styles };
+  return { plain, styles };
 }
 
 /**
@@ -417,9 +437,9 @@ function segmentSpans(
   if (runs.every((run) => run.style === 0)) return undefined;
   return runs.map((run) => ({
     text: run.text,
-    ...(run.style === 1 ? { bold: true } : {}),
-    ...(run.style === 2 ? { italic: true } : {}),
-    ...(run.style === 3 ? { code: true } : {}),
+    ...(run.style & BOLD ? { bold: true } : {}),
+    ...(run.style & ITALIC ? { italic: true } : {}),
+    ...(run.style & CODE ? { code: true } : {}),
   }));
 }
 
