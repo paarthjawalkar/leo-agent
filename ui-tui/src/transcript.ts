@@ -322,6 +322,23 @@ export function wrapSegments(text: string, width: number): string[] {
   return out.length ? out : [""];
 }
 
+const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+
+/**
+ * The text a list item paints.
+ *
+ * A `-`, `*` or `+` marker becomes a bullet glyph, so the transcript does not show the Markdown
+ * marker. An ordered item keeps the number the author wrote, because the number is content.
+ * The indentation stays, so a nested item is still nested after the line wraps.
+ */
+function listLineText(line: string): string {
+  const match = line.match(LIST_ITEM);
+  if (!match) return line;
+  const [, indent, marker, body] = match;
+  const bullet = /^\d/.test(marker) ? marker : "•";
+  return `${indent}${bullet} ${body}`;
+}
+
 /**
  * Expand display entries into the exact painted lines.
  *
@@ -373,18 +390,14 @@ export function flattenDisplay(
         }
         const lines = String(block.text ?? "").split("\n");
         lines.forEach((line, lineIndex) => {
+          // A heading paints bold and in its own colour, so it carries no `#` marker.
+          const text = block.kind === "list" ? listLineText(line) : line;
           const blockPrefix =
-            block.kind === "code"
-              ? "  "
-              : block.kind === "quote"
-                ? "│ "
-                : block.kind === "heading" && lineIndex === 0
-                  ? `${"#".repeat(block.level ?? 1)} `
-                  : "";
+            block.kind === "code" ? "  " : block.kind === "quote" ? "│ " : "";
           const prefix =
             (firstLine ? rowPrefix(entry.row.kind, labels) : "") + blockPrefix;
           firstLine = false;
-          const segments = wrapSegments(prefix + line, width);
+          const segments = wrapSegments(prefix + text, width);
           segments.forEach((segment, segmentIndex) => {
             out.push({
               type: "markdown",
