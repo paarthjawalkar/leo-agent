@@ -504,6 +504,45 @@ test("flattenDisplay keeps inline emphasis inside a narrow width", () => {
   }
 });
 
+test("flattenDisplay keeps underscores in identifiers, paths and URLs", () => {
+  const samples = [
+    "see leo_agent_test_file and foo_bar_baz end",
+    "https://example.com/a_b_c_d",
+    "C:\\Users\\me\\my_dir\\a_b.txt",
+  ];
+  for (const sample of samples) {
+    const lines = flattenDisplay(
+      [{ type: "row", row: { ...row("u1", "assistant", sample), done: true } }],
+      120,
+    );
+    const md = lines.filter((line) => line.type === "markdown");
+    assert.equal(md.map((line) => line.text).join(""), `LEO: ${sample}`, sample);
+    assert.ok(!md.some((line) => line.spans), JSON.stringify(md.map((l) => l.spans)));
+  }
+
+  // An underscore at a word boundary is still emphasis.
+  const emphasised = flattenDisplay(
+    [{ type: "row", row: { ...row("u2", "assistant", "an _italic_ word"), done: true } }],
+    120,
+  );
+  const spans = emphasised.filter((line) => line.type === "markdown").flatMap((line) => line.spans ?? []);
+  assert.ok(spans.some((span) => span.italic && span.text === "italic"), JSON.stringify(spans));
+});
+
+test("flattenDisplay keeps nested emphasis styled", () => {
+  const lines = flattenDisplay(
+    [{ type: "row", row: { ...row("n1", "assistant", "**bold *italic* end** and ***both***"), done: true } }],
+    120,
+  );
+  const md = lines.filter((line) => line.type === "markdown");
+  const text = md.map((line) => line.text).join("");
+  assert.equal(text, "LEO: bold italic end and both");
+  const spans = md.flatMap((line) => line.spans ?? []);
+  assert.ok(spans.some((span) => span.bold && span.italic && span.text === "italic"), JSON.stringify(spans));
+  assert.ok(spans.some((span) => span.bold && span.italic && span.text === "both"), JSON.stringify(spans));
+  assert.ok(spans.some((span) => span.bold && !span.italic && span.text === "bold "), JSON.stringify(spans));
+});
+
 test("flattenDisplay leaves an unclosed marker and a code block literal", () => {
   const unclosed = flattenDisplay(
     [{ type: "row", row: { ...row("i3", "assistant", "a **bold with no end"), done: true } }],
