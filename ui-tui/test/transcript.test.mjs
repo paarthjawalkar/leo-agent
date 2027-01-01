@@ -454,6 +454,45 @@ test("wrapSegments prices a tab at the tab stop from its column", () => {
   assert.equal(nearEdge.reduce((sum, seg) => sum + paintedWidth(seg), 0), 12);
 });
 
+test("flattenDisplay paints headings and bullets without their markdown markers", () => {
+  const text = "## Heading\n\n- first item\n  - nested item\n\n1. one\n2. two";
+  const lines = flattenDisplay(
+    [{ type: "row", row: { ...row("m1", "assistant", text), done: true } }],
+    40,
+  );
+  const texts = lines.filter((line) => line.type === "markdown").map((line) => line.text);
+  assert.equal(texts[0], "LEO: Heading");
+  assert.ok(!texts.some((t) => t.includes("#")), JSON.stringify(texts));
+  assert.ok(texts.includes("• first item"), JSON.stringify(texts));
+  assert.ok(texts.includes("  • nested item"), JSON.stringify(texts));
+  assert.ok(texts.includes("1. one"), JSON.stringify(texts));
+  assert.ok(texts.includes("2. two"), JSON.stringify(texts));
+  assert.ok(!texts.some((t) => /^\s*[-*+]\s/.test(t)), JSON.stringify(texts));
+});
+
+test("flattenDisplay keeps a heading and a bullet inside a narrow width", () => {
+  const text = "## A heading that is longer than the width\n\n- a bullet item that is longer than the width";
+  for (const width of [16, 24]) {
+    const lines = flattenDisplay(
+      [{ type: "row", row: { ...row("m2", "assistant", text), done: true } }],
+      width,
+    );
+    const texts = lines.filter((line) => line.type === "markdown").map((line) => line.text);
+    assert.ok(texts.every((t) => paintedWidth(t) <= width), JSON.stringify(texts));
+    assert.ok(!texts.some((t) => t.includes("#")), JSON.stringify(texts));
+    assert.ok(texts.some((t) => t.includes("•")), JSON.stringify(texts));
+  }
+});
+
+test("flattenDisplay paints a plain paragraph unchanged", () => {
+  const lines = flattenDisplay(
+    [{ type: "row", row: { ...row("m3", "assistant", "Just a sentence, no markdown."), done: true } }],
+    40,
+  );
+  const texts = lines.filter((line) => line.type === "markdown").map((line) => line.text);
+  assert.deepEqual(texts, ["LEO: Just a sentence, no markdown."]);
+});
+
 test("flattenDisplay keeps a tab-indented line inside the width", () => {
   const lines = flattenDisplay(
     [{ type: "row", row: { ...row("t1", "user", "\tindented line that wraps"), done: true } }],
