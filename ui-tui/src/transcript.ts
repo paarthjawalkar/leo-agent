@@ -199,6 +199,9 @@ export interface InlineSpan {
   bold?: boolean;
   italic?: boolean;
   code?: boolean;
+  strike?: boolean;
+  /** A link: the run paints underlined, and the address follows it in parentheses. */
+  link?: boolean;
 }
 
 export type FlatLine =
@@ -352,6 +355,8 @@ function listLineText(line: string): string {
 const BOLD = 1;
 const ITALIC = 2;
 const CODE = 4;
+const STRIKE = 8;
+const LINK = 16;
 
 /** A word character for the boundary rule: a letter, a digit or an underscore. */
 const WORD_CHAR = /[\p{L}\p{N}_]/u;
@@ -368,6 +373,11 @@ interface InlineRule {
 
 const INLINE_RULES: InlineRule[] = [
   { pattern: /^`([^`]+)`/, style: CODE, wordStart: false },
+  // A link paints its readable text, and the address follows in parentheses because the renderer
+  // cannot make it clickable. An autolink paints the address alone.
+  { pattern: /^\[([^\]]+)\]\(([^)\s]+)\)/, style: LINK, wordStart: false },
+  { pattern: /^<((?:https?:\/\/|mailto:)[^>\s]+)>/, style: LINK, wordStart: false },
+  { pattern: /^~~(?=\S)([\s\S]*?\S)~~/, style: STRIKE, wordStart: false },
   { pattern: /^\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/, style: BOLD | ITALIC, wordStart: false },
   { pattern: /^\*\*(?=\S)([\s\S]*?\S)\*\*/, style: BOLD, wordStart: false },
   { pattern: /^__(?=\S)([\s\S]*?\S)__(?!\w)/, style: BOLD, wordStart: true },
@@ -401,6 +411,14 @@ function parseInline(line: string, base = 0): { plain: string; styles: InlineSty
       if (!hit) continue;
       if (rule.style === CODE) {
         push(hit[1], base | CODE);
+      } else if (rule.style === LINK) {
+        const label = hit[1];
+        const address = hit[2];
+        const inner = parseInline(label, base | LINK);
+        plain += inner.plain;
+        styles.push(...inner.styles);
+        // The address stays visible unless the label already is the address.
+        if (address && address !== label) push(` (${address})`, base | LINK);
       } else {
         // Nested emphasis keeps both styles, as in **bold *italic* end**.
         const inner = parseInline(hit[1], base | rule.style);
@@ -440,6 +458,8 @@ function segmentSpans(
     ...(run.style & BOLD ? { bold: true } : {}),
     ...(run.style & ITALIC ? { italic: true } : {}),
     ...(run.style & CODE ? { code: true } : {}),
+    ...(run.style & STRIKE ? { strike: true } : {}),
+    ...(run.style & LINK ? { link: true } : {}),
   }));
 }
 
