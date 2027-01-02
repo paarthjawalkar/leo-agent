@@ -554,6 +554,43 @@ test("flattenDisplay paints a link's text and keeps the address visible", () => 
   assert.ok(linkRun.text.includes("(https://example.com/docs)"), JSON.stringify(spans));
 });
 
+test("flattenDisplay paints a link whose address holds parentheses", () => {
+  const lines = flattenDisplay(
+    [
+      {
+        type: "row",
+        row: {
+          ...row("l5", "assistant", "read [article](https://en.wikipedia.org/wiki/Foo_(bar)) now"),
+          done: true,
+        },
+      },
+    ],
+    120,
+  );
+  const text = lines.filter((line) => line.type === "markdown").map((line) => line.text).join("");
+  assert.equal(text, "LEO: read article (https://en.wikipedia.org/wiki/Foo_(bar)) now");
+  assert.ok(!text.endsWith(")) "), text);
+});
+
+test("flattenDisplay drops a link title and paints an email autolink", () => {
+  const titled = flattenDisplay(
+    [{ type: "row", row: { ...row("l6", "assistant", "see [docs](https://example.com \"Docs\") too"), done: true } }],
+    120,
+  );
+  assert.equal(
+    titled.filter((line) => line.type === "markdown").map((line) => line.text).join(""),
+    "LEO: see docs (https://example.com) too",
+  );
+
+  const email = flattenDisplay(
+    [{ type: "row", row: { ...row("l7", "assistant", "mail <name@example.com> today"), done: true } }],
+    120,
+  );
+  const md = email.filter((line) => line.type === "markdown");
+  assert.equal(md.map((line) => line.text).join(""), "LEO: mail name@example.com today");
+  assert.ok(md.flatMap((line) => line.spans ?? []).some((span) => span.link && span.text === "name@example.com"));
+});
+
 test("flattenDisplay paints an autolink once and does not repeat an address label", () => {
   const auto = flattenDisplay(
     [{ type: "row", row: { ...row("l2", "assistant", "open <https://example.com/x> now"), done: true } }],
